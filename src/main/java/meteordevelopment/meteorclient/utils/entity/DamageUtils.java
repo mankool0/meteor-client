@@ -47,6 +47,7 @@ import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.List;
 import java.util.function.BiFunction;
 
 import static meteordevelopment.meteorclient.MeteorClient.mc;
@@ -94,7 +95,7 @@ public class DamageUtils {
 
         double exposure = getExposure(explosionPos, targetBox, raycastFactory);
         double impact = (1 - (modDistance / power)) * exposure;
-        float damage = (int) ((impact * impact + impact) / 2 * 7 * 12 + 1);
+        float damage = (float) ((impact * impact + impact) / 2 * 7 * power + 1);
 
         return calculateReductions(damage, target, mc.level.damageSources().explosion(null));
     }
@@ -132,10 +133,18 @@ public class DamageUtils {
         if (target instanceof Player player && EntityUtils.getGameMode(player) == GameType.CREATIVE && !(player instanceof FakePlayerEntity))
             return 0f;
 
-        Vec3 position = predictMovement ? target.position().add(target.getDeltaMovement()) : target.position();
-
+        Vec3 position = target.position();
         AABB box = target.getBoundingBox();
-        if (predictMovement) box = box.move(target.getDeltaMovement());
+
+        if (predictMovement) {
+            // The client moves only its own player by velocity, others move to where the server sends them. Moved only
+            // as far as blocks let it: one standing on the ground still has gravity's velocity.
+            Vec3 velocity = target == mc.player ? target.getDeltaMovement() : new Vec3(target.getX() - target.xo, target.getY() - target.yo, target.getZ() - target.zo);
+            Vec3 movement = Entity.collideBoundingBox(target, velocity, box, mc.level, List.of());
+
+            position = position.add(movement);
+            box = box.move(movement);
+        }
 
         return explosionDamage(target, position, box, explosionPos, power, raycastFactory);
     }
@@ -159,7 +168,7 @@ public class DamageUtils {
      * @see Player#attack(Entity)
      */
     public static float getAttackDamage(LivingEntity attacker, Entity target) {
-        float itemDamage = (float) attacker.getAttributeValue(Attributes.ATTACK_DAMAGE);
+        float itemDamage = (float) getAttackDamageAttribute(attacker).getValue();
         DamageSource damageSource = attacker instanceof Player player ? mc.level.damageSources().playerAttack(player) : mc.level.damageSources().mobAttack(attacker);
 
         float damage = modifyAttackDamage(attacker, target, attacker.getWeaponItem(), damageSource, itemDamage);
@@ -167,14 +176,7 @@ public class DamageUtils {
     }
 
     public static float getAttackDamage(LivingEntity attacker, Entity target, ItemStack weapon) {
-        AttributeInstance original = attacker.getAttribute(Attributes.ATTACK_DAMAGE);
-        AttributeInstance copy = new AttributeInstance(Attributes.ATTACK_DAMAGE, unused1 -> {
-        });
-
-        copy.setBaseValue(original.getBaseValue());
-        for (AttributeModifier modifier : original.getModifiers()) {
-            copy.addTransientModifier(modifier);
-        }
+        AttributeInstance copy = getAttackDamageAttribute(attacker);
         copy.removeModifier(Item.BASE_ATTACK_DAMAGE_ID);
 
         ItemAttributeModifiers attributeModifiers = weapon.get(DataComponents.ATTRIBUTE_MODIFIERS);
@@ -189,6 +191,29 @@ public class DamageUtils {
 
         float damage = modifyAttackDamage(attacker, target, weapon, damageSource, itemDamage);
         return calculateReductions(damage, target, damageSource);
+    }
+
+    /**
+     * A copy of the attacker's attack damage attribute with what its effects add, like weakness and strength. The server
+     * adds those to its own copy only (LivingEntity#onEffectAdded) and doesn't send attack damage to clients.
+     */
+    private static AttributeInstance getAttackDamageAttribute(LivingEntity attacker) {
+        AttributeInstance original = attacker.getAttribute(Attributes.ATTACK_DAMAGE);
+        AttributeInstance copy = new AttributeInstance(Attributes.ATTACK_DAMAGE, unused1 -> {
+        });
+
+        copy.setBaseValue(original.getBaseValue());
+        for (AttributeModifier modifier : original.getModifiers()) {
+            copy.addTransientModifier(modifier);
+        }
+
+        for (MobEffectInstance effect : attacker.getActiveEffects()) {
+            effect.getEffect().value().createModifiers(effect.getAmplifier(), (attribute, modifier) -> {
+                if (attribute.equals(Attributes.ATTACK_DAMAGE)) copy.addOrUpdateTransientModifier(modifier);
+            });
+        }
+
+        return copy;
     }
 
     private static float modifyAttackDamage(LivingEntity attacker, Entity target, ItemStack weapon, DamageSource damageSource, float damage) {
@@ -275,8 +300,10 @@ public class DamageUtils {
      * @see LivingEntity#actuallyHurt(ServerLevel, DamageSource, float)
      */
     public static float calculateReductions(float damage, Entity entity, DamageSource damageSource) {
-        if (damageSource.scalesWithDifficulty()) {
+        // Only players take damage scaled by difficulty (Player#hurtServer)
+        if (entity instanceof Player && damageSource.scalesWithDifficulty()) {
             switch (mc.level.getDifficulty()) {
+                case PEACEFUL -> damage = 0;
                 case EASY -> damage = Math.min(damage / 2 + 1, damage);
                 case HARD -> damage *= 1.5f;
             }

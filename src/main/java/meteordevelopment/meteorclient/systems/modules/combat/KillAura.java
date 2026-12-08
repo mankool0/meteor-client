@@ -7,13 +7,16 @@ package meteordevelopment.meteorclient.systems.modules.combat;
 
 import meteordevelopment.meteorclient.events.packets.PacketEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
+import meteordevelopment.meteorclient.mixininterface.IServerboundInteractPacket;
 import meteordevelopment.meteorclient.pathing.PathManagers;
 import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.friends.Friends;
 import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.systems.modules.Modules;
+import meteordevelopment.meteorclient.utils.entity.DamageUtils;
 import meteordevelopment.meteorclient.utils.entity.EntityUtils;
+import meteordevelopment.meteorclient.utils.entity.HurtWindows;
 import meteordevelopment.meteorclient.utils.entity.SortPriority;
 import meteordevelopment.meteorclient.utils.entity.Target;
 import meteordevelopment.meteorclient.utils.entity.TargetUtils;
@@ -25,6 +28,7 @@ import meteordevelopment.meteorclient.utils.player.Rotations;
 import meteordevelopment.meteorclient.utils.world.TickRate;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.core.component.DataComponents;
+import net.minecraft.network.protocol.game.ServerboundInteractPacket;
 import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
 import net.minecraft.tags.ItemTags;
 import net.minecraft.world.InteractionHand;
@@ -144,7 +148,7 @@ public class KillAura extends Module {
 
     private final Setting<Integer> maxTargets = sgTargeting.add(new IntSetting.Builder()
         .name("max-targets")
-        .description("How many entities to target at once.")
+        .description("How many entities to target at once. With server timing it hits one at a time, the next by priority that can take the hit.")
         .defaultValue(1)
         .min(1)
         .sliderRange(1, 5)
@@ -207,6 +211,18 @@ public class KillAura extends Module {
 
     // Timing
 
+    private final Setting<Timing> timing = sgTiming.add(new EnumSetting.Builder<Timing>()
+        .name("timing")
+        .description("""
+                When to attack:
+                - Server:   As soon as the server counts the hit in full, from its tick rate, your ping and each target's hurt cooldown
+                - Cooldown: When your attack cooldown has recharged
+                - Fixed:    Every hit-delay ticks
+            """)
+        .defaultValue(Timing.Server)
+        .build()
+    );
+
     private final Setting<Boolean> pauseOnLag = sgTiming.add(new BoolSetting.Builder()
         .name("pause-on-lag")
         .description("Pauses if the server is lagging.")
@@ -239,13 +255,7 @@ public class KillAura extends Module {
         .name("TPS-sync")
         .description("Tries to sync attack delay with the server's TPS.")
         .defaultValue(true)
-        .build()
-    );
-
-    private final Setting<Boolean> customDelay = sgTiming.add(new BoolSetting.Builder()
-        .name("custom-delay")
-        .description("Use a custom delay instead of the vanilla cooldown.")
-        .defaultValue(false)
+        .visible(() -> timing.get() != Timing.Server)
         .build()
     );
 
@@ -255,7 +265,7 @@ public class KillAura extends Module {
         .defaultValue(11)
         .min(0)
         .sliderMax(60)
-        .visible(customDelay::get)
+        .visible(() -> timing.get() == Timing.Fixed)
         .build()
     );
 
@@ -268,9 +278,16 @@ public class KillAura extends Module {
         .build()
     );
 
+    // The server tick clock moves in fractions of a tick, a hit this close to full strength still crits and loses little
+    private static final double CHARGE_TOLERANCE = 0.3;
+
     private final static ArrayList<Item> FILTER = new ArrayList<>(List.of(Items.DIAMOND_SWORD, Items.DIAMOND_AXE, Items.DIAMOND_PICKAXE, Items.DIAMOND_SHOVEL, Items.DIAMOND_HOE, Items.MACE, Items.DIAMOND_SPEAR, Items.TRIDENT));
     private final List<Entity> targets = new ArrayList<>();
     private int switchTimer, hitTimer;
+    // Server timing: the server tick of our last attack or switch to another item, and the target hit next
+    private double attackResetTick;
+    private Item lastMainHandItem;
+    private Entity nextTarget;
     private boolean wasPathing = false;
     public boolean attacking, swapped;
     public static int previousSlot;
@@ -283,11 +300,20 @@ public class KillAura extends Module {
     public void onActivate() {
         previousSlot = -1;
         swapped = false;
+        nextTarget = null;
+        lastMainHandItem = null;
+
+        // Charged as far as the client counts, in server ticks
+        if (mc.player != null) {
+            double clientTicks = mc.player.getAttackStrengthScale(0) * mc.player.getCurrentItemAttackStrengthDelay();
+            attackResetTick = TickRate.INSTANCE.getServerTick() - clientTicks * TickRate.INSTANCE.getServerTickRate() / 20;
+        } else attackResetTick = Double.NEGATIVE_INFINITY;
     }
 
     @Override
     public void onDeactivate() {
         targets.clear();
+        nextTarget = null;
         stopAttacking();
     }
 
@@ -310,7 +336,7 @@ public class KillAura extends Module {
             stopAttacking();
             return;
         }
-        if (TickRate.INSTANCE.getTimeSinceLastTick() >= 1f && pauseOnLag.get()) {
+        if (pauseOnLag.get() && (timing.get() == Timing.Server ? TickRate.INSTANCE.getTimeOverdue() : TickRate.INSTANCE.getTimeSinceLastTick()) >= 1f) {
             stopAttacking();
             return;
         }
@@ -364,19 +390,89 @@ public class KillAura extends Module {
         }
 
         attacking = true;
+        updateMainHandItem();
         boolean hit = delayCheck();
-        if (rotation.get() == RotationMode.Always) rotate(primary, hit);
+        Entity aimAt = primary;
+        if (timing.get() == Timing.Server) {
+            hit = pickServerTarget(hit, Math.max(ticksUntilCharged(), 0));
+            aimAt = nextTarget;
+        }
+
+        if (rotation.get() == RotationMode.Always) rotate(aimAt, hit);
         if (pauseOnCombat.get() && PathManagers.get().isPathing() && !wasPathing) {
             PathManagers.get().pause();
             wasPathing = true;
         }
 
         if (hit) {
-            // every hit this tick is checked against the primary's rotation, the first one queued
-            for (Entity target : targets) {
-                if (inReach(target, primary)) attack(target);
+            if (timing.get() == Timing.Server) {
+                if (inReach(aimAt, aimAt)) attack(aimAt);
+            } else {
+                // every hit this tick is checked against the primary's rotation, the first one queued
+                for (Entity target : targets) {
+                    if (inReach(target, primary)) attack(target);
+                }
             }
         }
+    }
+
+    // Server timing
+
+    /**
+     * Picks the target to hit next: the first by priority whose hurt window has ended by the time the weapon is
+     * charged. One still in its window is passed over only when it stays in it for longer than the weapon takes to
+     * recharge, so hitting another first doesn't delay it. Returns whether to hit it now.
+     */
+    private boolean pickServerTarget(boolean charged, double untilCharged) {
+        double recharge = fullChargeTicks() - CHARGE_TOLERANCE;
+        Entity soonest = null;
+        double soonestOpen = Double.POSITIVE_INFINITY;
+
+        for (Entity entity : targets) {
+            nextTarget = entity;
+            if (!(entity instanceof LivingEntity living)) return charged;
+
+            double open = HurtWindows.getTicksUntilOpen(living);
+            double shutAfterCharged = open - untilCharged;
+
+            if (shutAfterCharged <= 0) return charged;
+            if (charged && topUpBeatsWaiting(living, shutAfterCharged, recharge)) return true;
+            if (shutAfterCharged < recharge) return false;
+
+            if (open < soonestOpen) {
+                soonest = entity;
+                soonestOpen = open;
+            }
+        }
+
+        nextTarget = soonest;
+        return false;
+    }
+
+    // A hit inside the hurt window counts by how much bigger it is than the hit that started it. Worth it when that
+    // much damage per tick of recharge beats a full hit after waiting for the window to end.
+    private boolean topUpBeatsWaiting(LivingEntity target, double wait, double recharge) {
+        float damage = DamageUtils.getAttackDamage(mc.player, target, mc.player.getMainHandItem());
+        if (HurtWindows.getState(target, damage) != HurtWindows.State.TopUp) return false;
+
+        return HurtWindows.getCountedDamage(target, damage) * (recharge + wait) > damage * recharge;
+    }
+
+    // Ticks to full strength: Player#attack takes the strength half a tick ahead. Attack speed is stored as a float, so
+    // the delay comes out a hair above what it should be (12.500001 for a sword), where the strength is 0.9999999.
+    private double fullChargeTicks() {
+        return Math.ceil(mc.player.getCurrentItemAttackStrengthDelay() - 0.5 - 0.01);
+    }
+
+    private double ticksUntilCharged() {
+        return fullChargeTicks() - CHARGE_TOLERANCE - (TickRate.INSTANCE.getServerTick() - attackResetTick);
+    }
+
+    // The server restarts the attack strength when the item in hand becomes another item (Player#tick)
+    private void updateMainHandItem() {
+        Item item = mc.player.getMainHandItem().getItem();
+        if (lastMainHandItem != null && item != lastMainHandItem) attackResetTick = TickRate.INSTANCE.getServerTick();
+        lastMainHandItem = item;
     }
 
     private void rotate(Entity target, boolean hit) {
@@ -407,6 +503,14 @@ public class KillAura extends Module {
     private void onSendPacket(PacketEvent.Send event) {
         if (event.packet instanceof ServerboundSetCarriedItemPacket) {
             switchTimer = switchDelay.get();
+        }
+    }
+
+    // Every attack restarts the attack strength, ours or another module's
+    @EventHandler
+    private void onSentPacket(PacketEvent.Sent event) {
+        if (event.packet instanceof ServerboundInteractPacket packet && ((IServerboundInteractPacket) packet).meteor$isAttack()) {
+            attackResetTick = TickRate.INSTANCE.getServerTick();
         }
     }
 
@@ -493,10 +597,12 @@ public class KillAura extends Module {
             return false;
         }
 
-        float delay = (customDelay.get()) ? hitDelay.get() : 0.5f;
+        if (timing.get() == Timing.Server) return ticksUntilCharged() <= 0;
+
+        float delay = (timing.get() == Timing.Fixed) ? hitDelay.get() : 0.5f;
         if (tpsSync.get()) delay /= (TickRate.INSTANCE.getTickRate() / 20);
 
-        if (customDelay.get()) {
+        if (timing.get() == Timing.Fixed) {
             if (hitTimer < delay) {
                 hitTimer++;
                 return false;
@@ -528,6 +634,7 @@ public class KillAura extends Module {
     }
 
     public Entity getTarget() {
+        if (timing.get() == Timing.Server && nextTarget != null && targets.contains(nextTarget)) return nextTarget;
         if (!targets.isEmpty()) return targets.getFirst();
         return null;
     }
@@ -536,6 +643,12 @@ public class KillAura extends Module {
     public String getInfoString() {
         if (!targets.isEmpty()) return EntityUtils.getName(getTarget());
         return null;
+    }
+
+    public enum Timing {
+        Server,
+        Cooldown,
+        Fixed
     }
 
     public enum AttackItems {

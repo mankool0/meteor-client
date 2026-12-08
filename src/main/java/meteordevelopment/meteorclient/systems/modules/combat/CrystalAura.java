@@ -7,12 +7,15 @@ package meteordevelopment.meteorclient.systems.modules.combat;
 
 import com.google.common.util.concurrent.AtomicDouble;
 import it.unimi.dsi.fastutil.ints.*;
+import it.unimi.dsi.fastutil.longs.Long2IntMap;
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import meteordevelopment.meteorclient.events.entity.EntityAddedEvent;
 import meteordevelopment.meteorclient.events.entity.EntityRemovedEvent;
 import meteordevelopment.meteorclient.events.packets.PacketEvent;
 import meteordevelopment.meteorclient.events.render.Render2DEvent;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
+import meteordevelopment.meteorclient.mixin.LocalPlayerAccessor;
 import meteordevelopment.meteorclient.mixininterface.IAABB;
 import meteordevelopment.meteorclient.mixininterface.IClipContext;
 import meteordevelopment.meteorclient.mixininterface.IVec3;
@@ -24,6 +27,7 @@ import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.utils.entity.DamageUtils;
 import meteordevelopment.meteorclient.utils.entity.EntityUtils;
+import meteordevelopment.meteorclient.utils.entity.HurtWindows;
 import meteordevelopment.meteorclient.utils.misc.Keybind;
 import meteordevelopment.meteorclient.utils.player.FindItemResult;
 import meteordevelopment.meteorclient.utils.player.InvUtils;
@@ -40,6 +44,7 @@ import meteordevelopment.orbit.EventHandler;
 import meteordevelopment.orbit.EventPriority;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.protocol.game.*;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
@@ -80,7 +85,7 @@ public class CrystalAura extends Module {
     private final Setting<Double> targetRange = sgGeneral.add(new DoubleSetting.Builder()
         .name("target-range")
         .description("Range in which to target players.")
-        .defaultValue(10)
+        .defaultValue(12)
         .min(0)
         .sliderMax(16)
         .build()
@@ -318,10 +323,15 @@ public class CrystalAura extends Module {
         .build()
     );
 
-    private final Setting<Boolean> smartDelay = sgBreak.add(new BoolSetting.Builder()
-        .name("smart-delay")
-        .description("Only breaks crystals when the target can receive damage.")
-        .defaultValue(false)
+    private final Setting<BreakTiming> breakTiming = sgBreak.add(new EnumSetting.Builder<BreakTiming>()
+        .name("break-timing")
+        .description("""
+                When to break a crystal near a target that was just hurt:
+                - Always:   Right away
+                - HurtTime: Once the target's hurt animation has ended
+                - Server:   When the server counts the explosion: the moment the target's hurt cooldown ends, from the server's tick rate and your ping, or right away if it does more damage than the hit that started the cooldown. Holds the crystal until then.
+            """)
+        .defaultValue(BreakTiming.Server)
         .build()
     );
 
@@ -378,7 +388,7 @@ public class CrystalAura extends Module {
 
     private final Setting<Boolean> fastBreak = sgBreak.add(new BoolSetting.Builder()
         .name("fast-break")
-        .description("Ignores break delay and tries to break the crystal as soon as it's spawned in the world.")
+        .description("Ignores break delay and breaks crystals in the first tick after they spawn.")
         .defaultValue(true)
         .build()
     );
@@ -563,6 +573,9 @@ public class CrystalAura extends Module {
 
     private final Vec3 vec3d = new Vec3(0, 0, 0);
     private final Vec3 playerEyePos = new Vec3(0, 0, 0);
+    // Where the eyes are next tick, when a rotation sent this tick is used, and when a crystal placed now is broken
+    private final Vec3 nextEyePos = new Vec3(0, 0, 0);
+    private final Vec3 dueEyePos = new Vec3(0, 0, 0);
     private final Vector3d vec3 = new Vector3d();
     private final BlockPos.MutableBlockPos blockPos = new BlockPos.MutableBlockPos();
     private final AABB box = new AABB(0, 0, 0, 0, 0, 0);
@@ -570,23 +583,39 @@ public class CrystalAura extends Module {
     private final Vec3 vec3dRayTraceEnd = new Vec3(0, 0, 0);
     private ClipContext clipContext;
 
-    // How far inside a hitbox to aim, so the look ray still enters it after float rotation rounding
+    // Reach to a hitbox is measured to its point closest to the eyes, moved this far inside it
     private static final double AIM_INSET = 0.05;
+    // How far inside a box the look ray has to go to count as looking at it, for rounding in Grim's ray maths
+    private static final double LOOK_MARGIN = 0.02;
+    // How far inside a crystal's hitbox to aim, so the look ray still enters it in reach from eyes a little off where
+    // they were expected
+    private static final double LOOK_INSET = 0.3;
     private final Vec3 breakAimPos = new Vec3(0, 0, 0);
     private final AABB rangeBox = new AABB(0, 0, 0, 0, 0, 0);
 
     private final IntSet placedCrystals = new IntOpenHashSet();
     private boolean placing;
     private int placingTimer;
+    // Ticks from placing a crystal to its spawn packet, the last few times
+    private static final int SPAWN_SAMPLES = 4;
+    private final int[] spawnTicks = new int[SPAWN_SAMPLES];
+    private int spawnSamples;
+    // Our places whose crystal isn't in yet, by the block the crystal goes in, with the tick of the first of them: the
+    // server refuses a place on that block again once the first one's crystal is there
+    private final Long2IntMap unspawnedPlaces = new Long2IntOpenHashMap();
+    private static final int UNSPAWNED_PLACE_TICKS = 40;
     public int kaTimer;
     private final BlockPos.MutableBlockPos placingCrystalBlockPos = new BlockPos.MutableBlockPos();
 
     private final IntSet removed = new IntOpenHashSet();
+    // Crystals that spawned since the last tick
+    private final IntSet addedCrystals = new IntOpenHashSet();
     private final Int2IntMap attemptedBreaks = new Int2IntOpenHashMap();
     private final Int2IntMap waitingToExplode = new Int2IntOpenHashMap();
     private int attacks;
 
-    private double serverYaw;
+    // The rotation of the last movement packet sent
+    private double serverYaw, serverPitch;
 
     private LivingEntity bestTarget;
     private double bestTargetDamage;
@@ -623,7 +652,9 @@ public class CrystalAura extends Module {
 
         attacks = 0;
 
-        serverYaw = mc.player.getYRot();
+        serverYaw = ((LocalPlayerAccessor) mc.player).meteor$getYRotLast();
+        serverPitch = ((LocalPlayerAccessor) mc.player).meteor$getXRotLast();
+        addedCrystals.clear();
 
         didRotateThisTick = false;
 
@@ -644,6 +675,7 @@ public class CrystalAura extends Module {
 
         attemptedBreaks.clear();
         waitingToExplode.clear();
+        unspawnedPlaces.clear();
 
         removed.clear();
 
@@ -656,6 +688,11 @@ public class CrystalAura extends Module {
 
     @EventHandler(priority = EventPriority.HIGH)
     private void onPreTick(TickEvent.Pre event) {
+        // Breaks and places go out now, before the tick's movement packet like the vanilla client's: Grim flags one sent
+        // after it as Post. Each needs the rotation already sent to look at what it hits: once one of Grim's checks has
+        // flagged, it checks against that rotation alone. A rotation it needs is sent this tick, and it goes out the next.
+        didRotateThisTick = false;
+
         // Update last rotation
         lastRotationTimer++;
 
@@ -664,6 +701,10 @@ public class CrystalAura extends Module {
             if (placingTimer > 0) placingTimer--;
             else placing = false;
         }
+
+        // Forget places refused by the server, and those from before the player entity changed
+        int tick = mc.player.tickCount;
+        unspawnedPlaces.long2IntEntrySet().removeIf(place -> place.getIntValue() > tick || tick - place.getIntValue() > UNSPAWNED_PLACE_TICKS);
 
         if (kaTimer > 0) kaTimer--;
 
@@ -689,12 +730,14 @@ public class CrystalAura extends Module {
         mainItem = mc.player.getMainHandItem().getItem();
         offItem = mc.player.getOffhandItem().getItem();
 
-        // Update waiting to explode crystals and mark them as existing if reached threshold
+        // Update waiting to explode crystals and mark them as existing if their removal is overdue: it takes as long
+        // as a placed crystal takes to spawn
+        int explodeTicks = Math.max(3, getSpawnTicks() + 1);
         for (IntIterator it = waitingToExplode.keySet().iterator(); it.hasNext(); ) {
             int id = it.nextInt();
             int ticks = waitingToExplode.get(id);
 
-            if (ticks > 3) {
+            if (ticks > explodeTicks) {
                 it.remove();
                 removed.remove(id);
             } else {
@@ -708,43 +751,43 @@ public class CrystalAura extends Module {
         findTargets();
 
         if (!targets.isEmpty()) {
-            if (!didRotateThisTick) doBreak();
-            if (!didRotateThisTick) doPlace();
+            doFastBreak();
+            doBreak();
+
+            // Nothing more to place for a target the break just sent kills
+            targets.removeIf(CrystalAura::isBeingKilled);
+            if (!targets.isEmpty()) doPlace();
         }
+
+        addedCrystals.clear();
     }
 
     @EventHandler(priority = EventPriority.LOWEST - 666)
     private void onPreTickLast(TickEvent.Pre event) {
         // Rotate to last rotation
         if (rotate.get() && lastRotationTimer < getLastRotationStopDelay() && !didRotateThisTick) {
-            Rotations.rotate(isLastRotationPos ? Rotations.getYaw(lastRotationPos) : lastYaw, isLastRotationPos ? Rotations.getPitch(lastRotationPos) : lastPitch, -100, null);
+            Rotations.rotate(isLastRotationPos ? getNextYaw(lastRotationPos) : lastYaw, isLastRotationPos ? getNextPitch(lastRotationPos) : lastPitch, -100, null);
         }
-    }
-
-    @EventHandler
-    private void onPostTick(TickEvent.Post event) {
-        // Reset here instead of in pre tick, so a fast break rotation queued between ticks blocks the next tick's
-        // rotations. Otherwise both get sent, the second one as an extra rotation packet.
-        didRotateThisTick = false;
     }
 
     @EventHandler
     private void onEntityAdded(EntityAddedEvent event) {
         if (!(event.entity instanceof EndCrystal)) return;
 
-        if (placing && event.entity.blockPosition().equals(placingCrystalBlockPos)) {
-            placing = false;
-            placingTimer = 0;
+        // A crystal from our place: placing takes from that place until now, also when the placing timer ran out first
+        long pos = event.entity.blockPosition().asLong();
+        if (unspawnedPlaces.containsKey(pos)) {
+            spawnTicks[spawnSamples++ % SPAWN_SAMPLES] = mc.player.tickCount - unspawnedPlaces.remove(pos);
             placedCrystals.add(event.entity.getId());
         }
 
-        if (fastBreak.get() && !didRotateThisTick && attacks < attackFrequency.get()) {
-            // The player has moved since the last tick
-            updateEyePos();
-
-            float damage = getBreakDamage(event.entity, true);
-            if (damage > minDamage.get()) doBreak(event.entity);
+        if (placing && event.entity.blockPosition().equals(placingCrystalBlockPos)) {
+            placing = false;
+            placingTimer = 0;
         }
+
+        // Packets are handled between ticks, after the tick's movement packet, so it is broken in the next tick
+        if (fastBreak.get()) addedCrystals.add(event.entity.getId());
     }
 
     @EventHandler
@@ -753,11 +796,36 @@ public class CrystalAura extends Module {
             placedCrystals.remove(event.entity.getId());
             removed.remove(event.entity.getId());
             waitingToExplode.remove(event.entity.getId());
+            addedCrystals.remove(event.entity.getId());
         }
+    }
+
+    private static boolean isBeingKilled(LivingEntity entity) {
+        if (entity.isHolding(stack -> stack.has(DataComponents.DEATH_PROTECTION))) return false;
+        return HurtWindows.getUnansweredDamage(entity) >= EntityUtils.getTotalHealth(entity);
     }
 
     private void updateEyePos() {
         ((IVec3) playerEyePos).meteor$set(mc.player.getX(), mc.player.getEyeY(), mc.player.getZ());
+
+        // Moved as far as last tick
+        ((IVec3) nextEyePos).meteor$set(
+            playerEyePos.x + mc.player.getX() - mc.player.xo,
+            playerEyePos.y + mc.player.getY() - mc.player.yo,
+            playerEyePos.z + mc.player.getZ() - mc.player.zo
+        );
+    }
+
+    // Rotations a movement packet sent this tick should carry: the server takes the next tick's breaks and places from
+    // where the player moves to meanwhile
+    private double getNextYaw(Vec3 pos) {
+        double yaw = Math.toDegrees(Math.atan2(pos.z - nextEyePos.z, pos.x - nextEyePos.x)) - 90;
+        return mc.player.getYRot() + Mth.wrapDegrees(yaw - mc.player.getYRot());
+    }
+
+    private double getNextPitch(Vec3 pos) {
+        double x = pos.x - nextEyePos.x, y = pos.y - nextEyePos.y, z = pos.z - nextEyePos.z;
+        return -Math.toDegrees(Math.atan2(y, Math.sqrt(x * x + z * z)));
     }
 
     private void setRotation(boolean isPos, Vec3 pos, double yaw, double pitch) {
@@ -784,7 +852,7 @@ public class CrystalAura extends Module {
 
         // Find best crystal to break
         for (Entity entity : mc.level.entitiesForRendering()) {
-            float damage = getBreakDamage(entity, true);
+            float damage = getBreakDamage(entity, true, true);
 
             if (damage > bestDamage) {
                 bestDamage = damage;
@@ -792,11 +860,65 @@ public class CrystalAura extends Module {
             }
         }
 
-        // Break the crystal
-        if (crystal != null) doBreak(crystal);
+        // Break the crystal, or look at the one held back for the server to count it, to break it the moment it does
+        if (crystal != null && !shouldHoldForWindow(crystal)) doBreak(crystal);
+        else if (rotate.get()) aimAtHeldCrystal();
     }
 
-    private float getBreakDamage(Entity entity, boolean checkCrystalAge) {
+    private void aimAtHeldCrystal() {
+        if (didRotateThisTick) return;
+
+        float bestDamage = 0;
+        Entity crystal = null;
+
+        for (Entity entity : mc.level.entitiesForRendering()) {
+            float damage = getBreakDamage(entity, false, false);
+
+            if (damage > bestDamage) {
+                bestDamage = damage;
+                crystal = entity;
+            }
+        }
+
+        if (crystal == null) return;
+
+        if (canHitNow(crystal.getBoundingBox())) keepRotation();
+        else rotateToBreak(crystal);
+    }
+
+    private void doFastBreak() {
+        for (IntIterator it = addedCrystals.iterator(); it.hasNext() && attacks < attackFrequency.get(); ) {
+            Entity crystal = mc.level.getEntity(it.nextInt());
+            if (crystal != null && getBreakDamage(crystal, true, true) > 0 && !shouldHoldForWindow(crystal)) doBreak(crystal);
+        }
+    }
+
+    /**
+     * Whether to hold a crystal ready to break for a target it would hit whose hurt window ends in a moment: when breaking
+     * it now and another crystal for that target would cost that target more ticks than holding costs the others. One
+     * crystal then hits them all in full, and their windows stay together.
+     */
+    private boolean shouldHoldForWindow(Entity crystal) {
+        if (breakTiming.get() != BreakTiming.Server) return false;
+
+        // Placed in this tick, a crystal is in after its spawn and a tick to break it
+        int nextCrystalTicks = getSpawnTicks() + 1;
+        double ticksPerServerTick = 20 / TickRate.INSTANCE.getServerTickRate();
+        blockPos.set(crystal.blockPosition()).move(0, -1, 0);
+
+        for (LivingEntity target : targets) {
+            double ticks = HurtWindows.getTicksUntilOpen(target) * ticksPerServerTick;
+            if (ticks <= 0 || 2 * ticks >= nextCrystalTicks) continue;
+
+            float damage = DamageUtils.crystalDamage(target, crystal.position(), predictMovement.get(), blockPos);
+            if (damage >= minDamage.get() && HurtWindows.getCountedDamage(target, damage) < damage) return true;
+        }
+
+        return false;
+    }
+
+    // counted: only the damage the targets would take if it exploded now, see break-timing
+    private float getBreakDamage(Entity entity, boolean checkCrystalAge, boolean counted) {
         if (!(entity instanceof EndCrystal)) return 0;
 
         // Check only break own
@@ -821,7 +943,7 @@ public class CrystalAura extends Module {
             return 0;
 
         // Check damage to targets and face place
-        float damage = getDamageToTargets(entity.position(), blockPos, true, false);
+        float damage = getDamageToTargets(entity.position(), blockPos, counted, false);
         boolean shouldFacePlace = shouldFacePlace();
         double minimumDamage = shouldFacePlace ? Math.min(minDamage.get(), 1.5d) : minDamage.get();
 
@@ -850,23 +972,68 @@ public class CrystalAura extends Module {
             }
         }
 
-        // Rotate and attack
-        if (rotate.get()) {
-            // Aim at the closest part of the hitbox, reach is measured along the look ray to where it enters the box
-            Vec3 aimPos = getBreakAimPos(crystal.getBoundingBox());
-            double yaw = Rotations.getYaw(aimPos);
-            double pitch = Rotations.getPitch(aimPos);
-
-            if (doYawSteps(yaw, pitch)) {
-                setRotation(true, aimPos, 0, 0);
-                Rotations.rotate(yaw, pitch, 50, () -> attackCrystal(crystal));
-
-                breakTimer = breakDelay.get();
-            }
-        } else {
-            attackCrystal(crystal);
-            breakTimer = breakDelay.get();
+        if (rotate.get() && !canHitNow(crystal.getBoundingBox())) {
+            rotateToBreak(crystal);
+            return;
         }
+
+        keepRotation();
+        attackCrystal(crystal);
+        breakTimer = breakDelay.get();
+    }
+
+    // The rotation held since the last turn is still in use, keep holding it
+    private void keepRotation() {
+        if (lastRotationTimer < getLastRotationStopDelay()) lastRotationTimer = 0;
+    }
+
+    private void rotateToBreak(Entity crystal) {
+        if (didRotateThisTick) return;
+
+        Vec3 aimPos = getBreakRotationPos(crystal.getBoundingBox(), crystal.blockPosition().below());
+        double yaw = getNextYaw(aimPos);
+        double pitch = getNextPitch(aimPos);
+
+        if (!doYawSteps(yaw, pitch)) return;
+
+        setRotation(true, aimPos, 0, 0);
+        Rotations.rotate(yaw, pitch, 50, null);
+    }
+
+    /**
+     * Where to look from next tick's eyes to break a crystal: where a crystal placed on the block under it is clicked,
+     * when that look ray enters the hitbox well within reach, so the next one can go on the same block without turning.
+     * Else the part of the hitbox closest to them, moved well inside it, as reach is measured along the look ray to where
+     * it enters the box.
+     */
+    private Vec3 getBreakRotationPos(AABB box, BlockPos supportPos) {
+        Vec3 placePos = getPlaceInfo(supportPos).getLocation();
+        if (rayHits(box, nextEyePos, breakRange.get() - LOOK_INSET, getNextYaw(placePos), getNextPitch(placePos))) return placePos;
+
+        return new Vec3(
+            Mth.clamp(nextEyePos.x, box.minX + LOOK_INSET, box.maxX - LOOK_INSET),
+            Mth.clamp(nextEyePos.y, box.minY + LOOK_INSET, box.maxY - LOOK_INSET),
+            Mth.clamp(nextEyePos.z, box.minZ + LOOK_INSET, box.maxZ - LOOK_INSET)
+        );
+    }
+
+    /**
+     * Turns to the crystal just placed on this block, the way a break turns to it: the break needs a rotation sent
+     * before it, and this one goes out before the crystal spawns. The place went out with the rotation already sent.
+     */
+    private void aimAtPlacedCrystal(BlockPos supportPos) {
+        if (!rotate.get() || !doBreak.get() || didRotateThisTick) return;
+
+        // A copy, getCrystalBox reuses its box
+        AABB box = getCrystalBox(supportPos).move(0, 0, 0);
+        Vec3 aimPos = getBreakRotationPos(box, supportPos);
+        double yaw = getNextYaw(aimPos);
+        double pitch = getNextPitch(aimPos);
+
+        if (!doYawSteps(yaw, pitch)) return;
+
+        setRotation(true, aimPos, 0, 0);
+        Rotations.rotate(yaw, pitch, 50, null);
     }
 
     private boolean isValidWeaknessItem(ItemStack itemStack, Entity crystal) {
@@ -874,11 +1041,10 @@ public class CrystalAura extends Module {
     }
 
     private void attackCrystal(Entity crystal) {
-        // The player moved since this attack was planned, recheck reach from the position the server now has
         if (crystal.isRemoved() || !canHitNow(crystal.getBoundingBox())) return;
 
-        // Attack
-        mc.player.connection.send(ServerboundInteractPacket.createAttackPacket(crystal, mc.player.isShiftKeyDown()));
+        // Attack the way the vanilla client does: a sprinting player slows down for a charged hit, and Grim expects it to
+        mc.gameMode.attack(mc.player, crystal);
         swing(InteractionHand.MAIN_HAND);
 
         attacks++;
@@ -900,9 +1066,20 @@ public class CrystalAura extends Module {
         double range = breakRange.get();
         if (!rotate.get()) return crystalBox.distanceToSqr(eyePos) <= range * range;
 
-        // Grim checks that the look ray of the last sent rotation enters the hitbox within reach
-        Vec3 end = eyePos.add(Vec3.directionFromRotation(Rotations.serverPitch, Rotations.serverYaw).scale(range));
-        return crystalBox.clip(eyePos, end).isPresent();
+        // Grim checks that the look ray enters the hitbox within reach
+        return looksAt(crystalBox, eyePos, range);
+    }
+
+    /**
+     * Whether the rotation of the last movement packet looks at the box.
+     */
+    private boolean looksAt(AABB box, Vec3 eyePos, double range) {
+        return rayHits(box, eyePos, range, serverYaw, serverPitch);
+    }
+
+    private static boolean rayHits(AABB box, Vec3 eyePos, double range, double yaw, double pitch) {
+        Vec3 end = eyePos.add(Vec3.directionFromRotation((float) pitch, (float) yaw).scale(range));
+        return box.deflate(LOOK_MARGIN).clip(eyePos, end).isPresent();
     }
 
     private void swing(InteractionHand hand) {
@@ -925,7 +1102,14 @@ public class CrystalAura extends Module {
 
     private void doPlace() {
         if (!doPlace.get() || placeTimer > 0) return;
+
+        // The crystal placed last is on its way, the server refuses another on that spot
+        if (placing) return;
         if (shouldPause(PauseMode.Place)) return;
+
+        // Server timing places a crystal to be in when a target's hurt window ends, not long before: the player and the
+        // targets would move away from it meanwhile
+        if (breakTiming.get() == BreakTiming.Server && getTicksUntilHurtable() > getPlaceLeadTicks()) return;
 
         // Return if there are no crystals in hotbar or offhand
         if (!InvUtils.testInHotbar(Items.END_CRYSTAL)) return;
@@ -941,10 +1125,20 @@ public class CrystalAura extends Module {
             if (noBowSwitch.get() && (mainItem == Items.BOW || offItem == Items.BOW)) return;
         } else if (mainItem != Items.END_CRYSTAL && offItem != Items.END_CRYSTAL) return;
 
-        // Check for multiplace
+        // Check for multiplace. A crystal held for the server to count it still takes the spot, another one would only
+        // go off in its explosion.
+        boolean counted = breakTiming.get() != BreakTiming.Server;
         for (Entity entity : mc.level.entitiesForRendering()) {
-            if (getBreakDamage(entity, false) > 0) return;
+            if (getBreakDamage(entity, false, counted) > 0) return;
         }
+
+        // Moved on as far per tick as last tick, by the time a crystal placed now is broken
+        int lead = getPlaceLeadTicks();
+        ((IVec3) dueEyePos).meteor$set(
+            playerEyePos.x + (mc.player.getX() - mc.player.xo) * lead,
+            playerEyePos.y,
+            playerEyePos.z + (mc.player.getZ() - mc.player.zo) * lead
+        );
 
         // Setup variables
         AtomicDouble bestDamage = new AtomicDouble(0);
@@ -969,13 +1163,14 @@ public class CrystalAura extends Module {
             // Check range
             if (!isInPlaceRange(bp)) return;
 
-            // A crystal that can't be broken from here is wasted, and break reach is shorter than place reach
-            if (doBreak.get() && !isInBreakRange(getCrystalBox(bp))) return;
+            // A crystal that can't be broken, from here and from where the player is headed when it's due, is wasted.
+            // Break reach is shorter than place reach.
+            if (doBreak.get() && (!isInBreakRange(getCrystalBox(bp), playerEyePos) || !isInBreakRange(getCrystalBox(bp), dueEyePos))) return;
 
             ((IVec3) vec3d).meteor$set(bp.getX() + 0.5, bp.getY() + 1, bp.getZ() + 0.5);
 
-            // Check damage to self and anti suicide
-            float selfDamage = DamageUtils.crystalDamage(mc.player, vec3d, predictMovement.get(), bp);
+            // Check damage to self and anti suicide, from here and from where the player is headed when it's due
+            float selfDamage = Math.max(DamageUtils.crystalDamage(mc.player, vec3d, predictMovement.get(), bp), getDueSelfDamage(vec3d, bp));
             if (selfDamage > maxDamage.get() || (antiSuicide.get() && selfDamage >= EntityUtils.getTotalHealth(mc.player)))
                 return;
 
@@ -1010,22 +1205,58 @@ public class CrystalAura extends Module {
 
             BlockHitResult result = getPlaceInfo(bestBlockPos.get());
 
-            if (rotate.get()) {
+            if (rotate.get() && !canPlaceNow(result.getBlockPos())) {
+                if (didRotateThisTick) return;
+
                 // Look at exactly where we click, the hit position is on the clicked face
-                double yaw = Rotations.getYaw(result.getLocation());
-                double pitch = Rotations.getPitch(result.getLocation());
+                double yaw = getNextYaw(result.getLocation());
+                double pitch = getNextPitch(result.getLocation());
 
-                if (yawStepMode.get() == YawStepMode.Break || doYawSteps(yaw, pitch)) {
-                    setRotation(true, result.getLocation(), 0, 0);
-                    Rotations.rotate(yaw, pitch, 50, () -> placeCrystal(result, bestDamage.get(), isSupport.get() ? bestBlockPos.get() : null));
+                if (yawStepMode.get() != YawStepMode.Break && !doYawSteps(yaw, pitch)) return;
 
-                    placeTimer += placeDelay.get();
-                }
-            } else {
-                placeCrystal(result, bestDamage.get(), isSupport.get() ? bestBlockPos.get() : null);
-                placeTimer += placeDelay.get();
+                setRotation(true, result.getLocation(), 0, 0);
+                Rotations.rotate(yaw, pitch, 50, null);
+                return;
             }
+
+            keepRotation();
+            placeCrystal(result, bestDamage.get(), isSupport.get() ? bestBlockPos.get() : null);
+            placeTimer += placeDelay.get();
+
+            if (placing) aimAtPlacedCrystal(result.getBlockPos());
         });
+    }
+
+    // Damage to self from a crystal on this block exploding when it's due, the player moved on to dueEyePos
+    private float getDueSelfDamage(Vec3 crystal, BlockPos obsidianPos) {
+        double dx = dueEyePos.x - playerEyePos.x;
+        double dz = dueEyePos.z - playerEyePos.z;
+        if ((dx == 0 && dz == 0) || mc.player.isCreative()) return 0;
+
+        return DamageUtils.crystalDamage(mc.player, mc.player.position().add(dx, 0, dz), mc.player.getBoundingBox().move(dx, 0, dz),
+            crystal, DamageUtils.getOverridingHitFactory(obsidianPos, Blocks.OBSIDIAN.defaultBlockState()));
+    }
+
+    // Client ticks until a hit on one of the targets counts in full
+    private double getTicksUntilHurtable() {
+        double ticks = Double.MAX_VALUE;
+        for (LivingEntity target : targets) ticks = Math.min(ticks, HurtWindows.getTicksUntilOpen(target));
+        return ticks * 20 / TickRate.INSTANCE.getServerTickRate();
+    }
+
+    // Client ticks from placing a crystal to breaking it: until it spawns, a tick to turn to it, and two ticks to spare
+    private int getPlaceLeadTicks() {
+        return getSpawnTicks() + 3;
+    }
+
+    // Client ticks from placing a crystal to its spawn packet: the longest of the last few, or the round trip from the
+    // ping the server reports before there are any. That ping is an average the server only moves slowly.
+    private int getSpawnTicks() {
+        if (spawnSamples == 0) return (int) Math.ceil(PlayerUtils.getPing() / 50.0) + 1;
+
+        int ticks = 0;
+        for (int i = 0; i < Math.min(spawnSamples, SPAWN_SAMPLES); i++) ticks = Math.max(ticks, spawnTicks[i]);
+        return ticks;
     }
 
     private BlockHitResult getPlaceInfo(BlockPos blockPos) {
@@ -1085,13 +1316,11 @@ public class CrystalAura extends Module {
         if (rangeBox.distanceToSqr(eyePos) > range * range) return false;
         if (!rotate.get() || rangeBox.contains(eyePos)) return true;
 
-        // Grim checks that the look ray of the last sent rotation hits the clicked block
-        Vec3 end = eyePos.add(Vec3.directionFromRotation(Rotations.serverPitch, Rotations.serverYaw).scale(range));
-        return rangeBox.clip(eyePos, end).isPresent();
+        // Grim checks that the look ray hits the clicked block
+        return looksAt(rangeBox, eyePos, range);
     }
 
     private void placeCrystal(BlockHitResult result, double damage, BlockPos supportBlock) {
-        // The player moved since this place was planned, recheck reach from the position the server now has
         if (!canPlaceNow(result.getBlockPos())) return;
 
         // Switch
@@ -1114,10 +1343,12 @@ public class CrystalAura extends Module {
 
             swing(hand);
 
+            // Until its spawn packet is in, or a round trip and a bit when the server refused it
             placing = true;
-            placingTimer = 4;
+            placingTimer = Math.max(4, getSpawnTicks() + 2);
             kaTimer = 8;
             placingCrystalBlockPos.set(result.getBlockPos()).move(0, 1, 0);
+            unspawnedPlaces.putIfAbsent(placingCrystalBlockPos.asLong(), mc.player.tickCount);
 
             placeRenderPos.set(result.getBlockPos());
             renderDamage = damage;
@@ -1153,6 +1384,7 @@ public class CrystalAura extends Module {
     private void onPacketSent(PacketEvent.Sent event) {
         if (event.packet instanceof ServerboundMovePlayerPacket packet) {
             serverYaw = packet.getYRot((float) serverYaw);
+            serverPitch = packet.getXRot((float) serverPitch);
         }
     }
 
@@ -1216,7 +1448,9 @@ public class CrystalAura extends Module {
             if (pauseOnUse.get().matches(process)) return true;
         }
 
-        if (pauseOnLag.get() && TickRate.INSTANCE.getTimeSinceLastTick() >= 1.0f) return true;
+        // Not responding: no time update for a second past when the next was due. Folia sends one every 20 ticks of the
+        // player's region, more than a second apart whenever the region runs below 20 TPS.
+        if (pauseOnLag.get() && TickRate.INSTANCE.getTimeOverdue() >= 1.0f) return true;
         for (Module module : pauseModules.get()) if (module.isActive()) return true;
         if (pauseOnMine.get().matches(process) && mc.gameMode.isDestroying()) return true;
         return (EntityUtils.getTotalHealth(mc.player) <= pauseHealth.get());
@@ -1233,25 +1467,29 @@ public class CrystalAura extends Module {
     }
 
     private boolean isInBreakRange(AABB crystalBox) {
-        Vec3 aimPos = getBreakAimPos(crystalBox);
-        double distance = playerEyePos.distanceToSqr(aimPos);
+        return isInBreakRange(crystalBox, playerEyePos);
+    }
+
+    private boolean isInBreakRange(AABB crystalBox, Vec3 eyePos) {
+        Vec3 aimPos = getBreakAimPos(crystalBox, eyePos);
+        double distance = eyePos.distanceToSqr(aimPos);
 
         if (distance > breakRange.get() * breakRange.get()) return false;
         if (distance <= breakWallsRange.get() * breakWallsRange.get()) return true;
 
         // Behind wall if a block is in the way
-        ((IClipContext) clipContext).meteor$set(playerEyePos, aimPos, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, mc.player);
+        ((IClipContext) clipContext).meteor$set(eyePos, aimPos, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, mc.player);
         return mc.level.clip(clipContext).getType() == HitResult.Type.MISS;
     }
 
     /**
      * The point of the hitbox closest to the eyes, moved slightly inside it.
      */
-    private Vec3 getBreakAimPos(AABB crystalBox) {
+    private Vec3 getBreakAimPos(AABB crystalBox, Vec3 eyePos) {
         ((IVec3) breakAimPos).meteor$set(
-            Mth.clamp(playerEyePos.x, crystalBox.minX + AIM_INSET, crystalBox.maxX - AIM_INSET),
-            Mth.clamp(playerEyePos.y, crystalBox.minY + AIM_INSET, crystalBox.maxY - AIM_INSET),
-            Mth.clamp(playerEyePos.z, crystalBox.minZ + AIM_INSET, crystalBox.maxZ - AIM_INSET)
+            Mth.clamp(eyePos.x, crystalBox.minX + AIM_INSET, crystalBox.maxX - AIM_INSET),
+            Mth.clamp(eyePos.y, crystalBox.minY + AIM_INSET, crystalBox.maxY - AIM_INSET),
+            Mth.clamp(eyePos.z, crystalBox.minZ + AIM_INSET, crystalBox.maxZ - AIM_INSET)
         );
 
         return breakAimPos;
@@ -1286,18 +1524,18 @@ public class CrystalAura extends Module {
         return nearestTarget;
     }
 
-    private float getDamageToTargets(Vec3 vec3d, BlockPos obsidianPos, boolean breaking, boolean fast) {
+    private float getDamageToTargets(Vec3 vec3d, BlockPos obsidianPos, boolean counted, boolean fast) {
         float damage = 0;
 
         if (fast) {
             LivingEntity target = getNearestTarget();
-            if (!(smartDelay.get() && breaking && target.hurtTime > 0))
-                damage = DamageUtils.crystalDamage(target, vec3d, predictMovement.get(), obsidianPos);
+            damage = DamageUtils.crystalDamage(target, vec3d, predictMovement.get(), obsidianPos);
+            if (counted) damage = getCountedDamage(target, damage);
         } else {
             for (LivingEntity target : targets) {
-                if (smartDelay.get() && breaking && target.hurtTime > 0) continue;
-
                 float dmg = DamageUtils.crystalDamage(target, vec3d, predictMovement.get(), obsidianPos);
+                if (counted) dmg = getCountedDamage(target, dmg);
+                if (dmg <= 0) continue;
 
                 // Update best target
                 if (dmg > bestTargetDamage) {
@@ -1311,6 +1549,15 @@ public class CrystalAura extends Module {
         }
 
         return damage;
+    }
+
+    // How much of the explosion the target takes if the crystal is broken now
+    private float getCountedDamage(LivingEntity target, float damage) {
+        return switch (breakTiming.get()) {
+            case Always -> damage;
+            case HurtTime -> target.hurtTime > 0 ? 0 : damage;
+            case Server -> HurtWindows.getCountedDamage(target, damage);
+        };
     }
 
     @Override
@@ -1329,6 +1576,9 @@ public class CrystalAura extends Module {
 
             // Withers can't be damaged while charging up after being built
             if (livingEntity instanceof WitherBoss wither && wither.getInvulnerableTicks() > 0) continue;
+
+            // A crystal we broke kills it once the server takes it
+            if (isBeingKilled(livingEntity)) continue;
 
             // Player
             if (livingEntity instanceof Player player) {
@@ -1452,6 +1702,12 @@ public class CrystalAura extends Module {
             TextRenderer.get().end();
             NametagUtils.end();
         }
+    }
+
+    public enum BreakTiming {
+        Always,
+        HurtTime,
+        Server
     }
 
     public enum YawStepMode {
